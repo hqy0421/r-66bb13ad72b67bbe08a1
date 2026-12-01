@@ -7,7 +7,9 @@ LeaseCanvas is a loopback-safe DHCP-style lease laboratory written in Go. It all
 - `(client-id, binding-id, family)` is the lease identity.
 - A resource is unique within its pool while an offer or active lease occupies it.
 - Relay affinity, pool generation, T1, T2, and expiry are persisted with the lease.
-- A reply is emitted only after the corresponding journal frame has been synced.
+- A reply is emitted only after the journal frame carrying its lease has been synced; concurrent requests share bounded group commits, so one ACK never precedes the durability of its own frame.
+- Group commits are capped by `group_commit_max_batch` and `group_commit_max_wait_millis`: a burst coalesces into one write and one fsync per batch with deterministic, gap-free sequences, while a lone request flushes on the timer instead of waiting for company.
+- A batch write or sync failure rolls the whole batch back: none of its leases reaches memory or consumes a sequence, and earlier durable batches still recover on reopen.
 - A truncated final frame is removed on reopen; corruption before the tail stops recovery.
 
 The project is not a privileged DHCP daemon and never configures host interfaces. Its binary protocol is deliberately private (`LCV1`) and intended for closed loopback experiments.
@@ -51,7 +53,7 @@ The destination must not already exist, which prevents an accidental second migr
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
-- `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
-- `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.
+- `internal/journal`: durable framed events, batched writes with one fsync per group, recovery, legacy reader and fault injection.
+- `internal/server`: group-commit journal-before-reply orchestration (bounded batches, timer flush, all-or-nothing memory apply), UDP concurrency and sweeper.
 
 `demo` exercises discover → request → renew → release using multiple UDP exchanges. `fault-demo` tears the final journal frame mid-payload, then reopens the service and reports the exact tail recovery boundary. Those commands are stable validation entry points, not hidden author probes.

@@ -28,12 +28,14 @@ type RealClock struct{}
 func (RealClock) Now() time.Time { return time.Now().UTC() }
 
 type Config struct {
-	ServerID          string       `json:"server_id"`
-	Listen            string       `json:"listen"`
-	JournalPath       string       `json:"journal_path"`
-	OfferSeconds      int64        `json:"offer_seconds"`
-	SweepMilliseconds int64        `json:"sweep_milliseconds"`
-	Pools             pools.Config `json:"pools"`
+	ServerID                 string       `json:"server_id"`
+	Listen                   string       `json:"listen"`
+	JournalPath              string       `json:"journal_path"`
+	OfferSeconds             int64        `json:"offer_seconds"`
+	SweepMilliseconds        int64        `json:"sweep_milliseconds"`
+	GroupCommitMaxBatch      int          `json:"group_commit_max_batch"`
+	GroupCommitMaxWaitMillis int64        `json:"group_commit_max_wait_millis"`
+	Pools                    pools.Config `json:"pools"`
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -60,6 +62,12 @@ func LoadConfig(path string) (Config, error) {
 	if c.SweepMilliseconds <= 0 {
 		c.SweepMilliseconds = 250
 	}
+	if c.GroupCommitMaxBatch <= 0 {
+		c.GroupCommitMaxBatch = 32
+	}
+	if c.GroupCommitMaxWaitMillis <= 0 {
+		c.GroupCommitMaxWaitMillis = 5
+	}
 	return c, nil
 }
 
@@ -75,13 +83,14 @@ type Audit struct {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	cfg    Config
-	clock  Clock
-	pools  *pools.Manager
-	leases *leases.Store
-	log    *journal.Log
-	audit  io.Writer
+	mu        sync.Mutex
+	cfg       Config
+	clock     Clock
+	pools     *pools.Manager
+	leases    *leases.Store
+	log       *journal.Log
+	committer *GroupCommitter
+	audit     io.Writer
 }
 
 func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResult, error) {
@@ -99,28 +108,40 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if err != nil {
 		return nil, scan, err
 	}
-	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit}
+	store := leases.NewStore()
+	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: store, log: log, audit: audit}
 	for _, event := range scan.Events {
 		if event.Kind == journal.LeaseApplied && event.Lease != nil {
-			if err := s.leases.Apply(*event.Lease); err != nil {
+			if err := store.Apply(*event.Lease); err != nil {
 				log.Close()
 				return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
 			}
 		}
 	}
-	for _, l := range s.leases.Occupying(clock.Now()) {
+	for _, l := range store.Occupying(clock.Now()) {
 		if err := pm.Claim(l.PoolID, l.Resource, l.ID); err != nil {
 			log.Close()
 			return nil, scan, fmt.Errorf("server: rebuild pool claim for %s: %w", l.ID, err)
 		}
 	}
+	s.committer = NewGroupCommitter(&s.mu, store, pm, log, clock, cfg.GroupCommitMaxBatch, time.Duration(cfg.GroupCommitMaxWaitMillis)*time.Millisecond)
 	return s, scan, nil
 }
 
-func (s *Service) Close() error                             { return s.log.Close() }
+// Close flushes and stops the group committer first (so every queued
+// transition reaches the journal) and then closes the file.
+func (s *Service) Close() error {
+	// Stop accepting new work before the coordinator drains, and make sure no
+	// handler is midway through a commit while the journal file is closing.
+	s.mu.Lock()
+	s.mu.Unlock()
+	s.committer.Close()
+	return s.log.Close()
+}
 func (s *Service) Store() *leases.Store                     { return s.leases }
 func (s *Service) Pools() *pools.Manager                    { return s.pools }
 func (s *Service) SetJournalFault(point journal.FaultPoint) { s.log.SetFault(point) }
+func (s *Service) CommitStats() CommitStats                 { return s.committer.Stats() }
 
 func (s *Service) writeAudit(a Audit) {
 	a.At = s.clock.Now()
@@ -128,8 +149,38 @@ func (s *Service) writeAudit(a Audit) {
 	_, _ = fmt.Fprintln(s.audit, string(b))
 }
 
-func (s *Service) appendLease(l leases.Lease) error {
-	return s.log.Append(journal.Event{Kind: journal.LeaseApplied, At: s.clock.Now(), Lease: &l})
+// commitDurable joins one fully prepared transition into the group commit.
+// The service mutex is released while the caller waits for durability, so
+// other requests can prepare concurrently; the coordinator re-takes the same
+// mutex exclusively to verify, sync and apply the batch.
+func (s *Service) commitDurable(l leases.Lease, op pools.Op) (leases.Lease, error) {
+	item := &commitItem{
+		lease:  l,
+		at:     s.clock.Now(),
+		poolOp: op,
+		result: make(chan error, 1),
+	}
+	s.mu.Unlock()
+	committed, err := s.committer.Submit(item)
+	s.mu.Lock()
+	return committed, err
+}
+
+// commitDurableBuild joins an offer whose resource is selected inside the
+// commit barrier. The builder receives the resolved resource and constructs
+// the lease only then, so lease IDs are always derived from the real
+// resource.
+func (s *Service) commitDurableBuild(builder LeaseBuilder, op pools.Op) (leases.Lease, error) {
+	item := &commitItem{
+		builder: builder,
+		at:      s.clock.Now(),
+		poolOp:  op,
+		result:  make(chan error, 1),
+	}
+	s.mu.Unlock()
+	committed, err := s.committer.Submit(item)
+	s.mu.Lock()
+	return committed, err
 }
 
 func relaySource(addr net.Addr) netip.Addr {
@@ -184,23 +235,24 @@ func (s *Service) discover(m wire.Message, identity string, source netip.Addr, n
 	if err != nil {
 		return s.nak(m, err), nil
 	}
-	resource, err := s.pools.Candidate(selection.Pool.ID, identity, m.Requested)
-	if err != nil {
-		return s.nak(m, err), nil
+	// Resource selection and lease construction are deferred to the group
+	// commit barrier: the committer resolves the resource on a simulated pool
+	// copy, then builds the lease from that concrete resource, so a failed
+	// batch leaves no cursor, claim or lease side effect.
+	builder := func(resource string) (leases.Lease, error) {
+		return s.leases.BuildOffer(identity, m.ClientID, m.BindingID, m.Family.String(), selection.Pool.ID, resource, s.pools.Generation(), m.TransactionID, selection.Binding, now, time.Duration(s.cfg.OfferSeconds)*time.Second)
 	}
-	offer, err := s.leases.BuildOffer(identity, m.ClientID, m.BindingID, m.Family.String(), selection.Pool.ID, resource, s.pools.Generation(), m.TransactionID, selection.Binding, now, time.Duration(s.cfg.OfferSeconds)*time.Second)
-	if err != nil {
-		return wire.Message{}, err
+	op := pools.Op{
+		Kind:      pools.OpClaim,
+		PoolID:    selection.Pool.ID,
+		Identity:  identity,
+		Requested: m.Requested,
 	}
-	if err := s.appendLease(offer); err != nil {
+	committed, err := s.commitDurableBuild(builder, op)
+	if err != nil {
 		return s.nak(m, fmt.Errorf("durable offer failed: %w", err)), nil
 	}
-	if err := s.pools.Claim(offer.PoolID, offer.Resource, offer.ID); err != nil {
-		return wire.Message{}, err
-	}
-	if err := s.leases.Apply(offer); err != nil {
-		return wire.Message{}, err
-	}
+	offer := committed
 	r := wire.Reply(m, wire.Offer)
 	s.fillReply(&r, offer, now)
 	s.writeAudit(Audit{Type: m.Type.String(), Transaction: m.TransactionID, Outcome: "offered", LeaseID: offer.ID, Resource: offer.Resource})
@@ -232,14 +284,9 @@ func (s *Service) request(m wire.Message, identity string, now time.Time) (wire.
 	if err != nil {
 		return s.nak(m, err), nil
 	}
-	if err := s.appendLease(active); err != nil {
+	op := pools.Op{Kind: pools.OpTransfer, PoolID: active.PoolID, Resource: active.Resource, FromID: offer.ID, LeaseID: active.ID}
+	if _, err := s.commitDurable(active, op); err != nil {
 		return s.nak(m, fmt.Errorf("durable activation failed: %w", err)), nil
-	}
-	if err := s.pools.Transfer(active.PoolID, active.Resource, offer.ID, active.ID); err != nil {
-		return wire.Message{}, err
-	}
-	if err := s.leases.Apply(active); err != nil {
-		return wire.Message{}, err
 	}
 	r := wire.Reply(m, wire.Ack)
 	s.fillReply(&r, active, now)
@@ -268,14 +315,9 @@ func (s *Service) renew(m wire.Message, identity string, intent renew.Intent, no
 	if err != nil {
 		return s.nak(m, err), nil
 	}
-	if err := s.appendLease(next); err != nil {
+	op := pools.Op{Kind: pools.OpTransfer, PoolID: next.PoolID, Resource: next.Resource, FromID: current.ID, LeaseID: next.ID}
+	if _, err := s.commitDurable(next, op); err != nil {
 		return s.nak(m, fmt.Errorf("durable renewal failed: %w", err)), nil
-	}
-	if err := s.pools.Transfer(next.PoolID, next.Resource, current.ID, next.ID); err != nil {
-		return wire.Message{}, err
-	}
-	if err := s.leases.Apply(next); err != nil {
-		return wire.Message{}, err
 	}
 	r := wire.Reply(m, wire.Ack)
 	s.fillReply(&r, next, now)
@@ -295,14 +337,9 @@ func (s *Service) terminal(m wire.Message, identity string, state leases.State, 
 	if err != nil {
 		return wire.Message{}, err
 	}
-	if err := s.appendLease(next); err != nil {
+	op := pools.Op{Kind: pools.OpRelease, PoolID: current.PoolID, Resource: current.Resource, LeaseID: current.ID}
+	if _, err := s.commitDurable(next, op); err != nil {
 		return s.nak(m, fmt.Errorf("durable terminal transition failed: %w", err)), nil
-	}
-	if err := s.pools.Release(current.PoolID, current.Resource, current.ID); err != nil {
-		return wire.Message{}, err
-	}
-	if err := s.leases.Apply(next); err != nil {
-		return wire.Message{}, err
 	}
 	r := wire.Reply(m, wire.Ack)
 	r.ServerID = s.cfg.ServerID
@@ -340,23 +377,36 @@ func (s *Service) Sweep() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clock.Now()
+	items := []*commitItem{}
+	expiring := []leases.Lease{}
 	for _, current := range s.leases.List() {
 		if (current.State == leases.Active || current.State == leases.Offered) && !now.Before(current.ExpiresAt) {
 			next, err := leases.Terminal(current, leases.Expired, now, "deadline elapsed")
 			if err != nil {
 				return err
 			}
-			if err := s.appendLease(next); err != nil {
-				return err
-			}
-			if err := s.pools.Release(current.PoolID, current.Resource, current.ID); err != nil {
-				return err
-			}
-			if err := s.leases.Apply(next); err != nil {
-				return err
-			}
-			s.writeAudit(Audit{Type: "SWEEP", Outcome: "expired", LeaseID: next.ID, Resource: next.Resource})
+			items = append(items, &commitItem{
+				lease:  next,
+				at:     now,
+				poolOp: pools.Op{Kind: pools.OpRelease, PoolID: current.PoolID, Resource: current.Resource, LeaseID: current.ID},
+				result: make(chan error, 1),
+			})
+			expiring = append(expiring, next)
 		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	// All expirations share one batch, one write and one Sync; the whole
+	// sweeper pass either durably commits or leaves memory untouched.
+	s.mu.Unlock()
+	err := s.committer.SubmitBatch(items)
+	s.mu.Lock()
+	if err != nil {
+		return err
+	}
+	for _, next := range expiring {
+		s.writeAudit(Audit{Type: "SWEEP", Outcome: "expired", LeaseID: next.ID, Resource: next.Resource})
 	}
 	return nil
 }

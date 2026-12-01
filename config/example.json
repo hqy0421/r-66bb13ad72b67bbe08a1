@@ -4,6 +4,8 @@
   "journal_path": "var/leases.lcj",
   "offer_seconds": 30,
   "sweep_milliseconds": 250,
+  "group_commit_max_batch": 32,
+  "group_commit_max_wait_millis": 5,
   "pools": {
     "generation": 3,
     "pools": [

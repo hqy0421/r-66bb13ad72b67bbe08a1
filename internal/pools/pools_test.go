@@ -127,3 +127,77 @@ func TestTopologyFindsAmbiguousPools(t *testing.T) {
 		t.Fatal("expected ambiguity")
 	}
 }
+
+func claimOp(pool, identity, lease string) Op {
+	return Op{Kind: OpClaim, PoolID: pool, Identity: identity, LeaseID: lease}
+}
+
+func TestVerifyBatchSelectsDistinctResourcesWithoutMutatingLive(t *testing.T) {
+	m, _ := NewManager(configForTest())
+	// relay pool spans 10.1.0.10-20, room for three distinct claims.
+	ops := []Op{
+		claimOp("relay", "4:b1:eth0", "l1"),
+		claimOp("relay", "4:b2:eth0", "l2"),
+		claimOp("relay", "4:b3:eth0", "l3"),
+	}
+	resolved, used, cursors, err := m.VerifyBatch(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, op := range resolved {
+		if op.Resource == "" || seen[op.Resource] {
+			t.Fatalf("bad or duplicate resource in %#v", resolved)
+		}
+		seen[op.Resource] = true
+	}
+	if len(m.used) != 0 || len(m.cursors) != 0 {
+		t.Fatalf("VerifyBatch mutated live state: used=%#v cursors=%#v", m.used, m.cursors)
+	}
+	if len(used) != 3 || len(cursors) != 1 {
+		t.Fatalf("simulated state wrong: %#v %#v", used, cursors)
+	}
+}
+
+func TestCommitBatchInstallsSimulatedStateAtomically(t *testing.T) {
+	m, _ := NewManager(configForTest())
+	ops := []Op{
+		claimOp("relay", "4:c1:eth0", "lease-1"),
+		claimOp("relay", "4:c2:eth0", "lease-2"),
+	}
+	_, used, cursors, err := m.VerifyBatch(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CommitBatch(used, cursors); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := m.Capacity("relay"); n != 2 {
+		t.Fatalf("capacity=%d", n)
+	}
+	// A rejected batch must not change anything.
+	bad := []Op{{Kind: OpTransfer, PoolID: "relay", Resource: "10.1.0.99", FromID: "ghost", LeaseID: "x"}}
+	if _, _, _, err := m.VerifyBatch(bad); err == nil {
+		t.Fatal("expected conflict")
+	}
+	if n, _ := m.Capacity("relay"); n != 2 {
+		t.Fatalf("failed verification changed live capacity=%d", n)
+	}
+}
+
+func TestBatchExhaustionFailsWithoutCursorSideEffects(t *testing.T) {
+	m, _ := NewManager(configForTest())
+	// default pool only has 10.0.0.10-12 (three addresses, one reserved).
+	ops := []Op{
+		claimOp("default", "4:e1:eth0", "e1"),
+		claimOp("default", "4:e2:eth0", "e2"),
+		claimOp("default", "4:e3:eth0", "e3"),
+		claimOp("default", "4:e4:eth0", "e4"),
+	}
+	if _, _, _, err := m.VerifyBatch(ops); err == nil {
+		t.Fatal("expected exhaustion")
+	}
+	if len(m.used) != 0 || len(m.cursors) != 0 {
+		t.Fatalf("exhausted batch leaked state: used=%#v cursors=%#v", m.used, m.cursors)
+	}
+}

@@ -83,11 +83,21 @@ const (
 )
 
 type Log struct {
-	mu    sync.Mutex
-	path  string
-	file  *os.File
-	next  uint64
-	fault FaultPoint
+	mu       sync.Mutex
+	path     string
+	file     *os.File
+	next     uint64
+	fault    FaultPoint
+	syncHook func()
+}
+
+// SetSyncHook installs a callback invoked immediately before every file Sync
+// (including a blocking one used by tests). It is a test seam; production
+// code leaves it unset.
+func (l *Log) SetSyncHook(hook func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.syncHook = hook
 }
 
 func Open(path string) (*Log, ScanResult, error) {
@@ -144,58 +154,118 @@ func encodeFrame(e Event) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// Append durable-commits a single event. It is a thin wrapper over
+// AppendBatch, so solo traffic and grouped traffic share exactly one write
+// and durability path.
 func (l *Log) Append(e Event) error {
+	_, err := l.AppendBatch([]Event{e})
+	return err
+}
+
+// BatchResult reports the durable outcome of one AppendBatch call. Frames
+// belonging to one batch are written in one contiguous write and made durable
+// with one Sync: either every event reaches storage or none of them does.
+type BatchResult struct {
+	// Sequences are assigned in the same order as the supplied events.
+	Sequences []uint64
+	// Frames is the number of bytes the batch occupied in the journal.
+	Bytes int64
+	// Synced is true only after the single group Sync returned successfully.
+	Synced bool
+}
+
+// AppendBatch assigns contiguous, gap-free sequences to the events in their
+// supplied order, encodes their frames, writes the whole group with one write,
+// and durably flushes it with one Sync. A write or sync failure truncates the
+// file back to the batch start, so earlier durable batches stay recoverable
+// and no frame from the failed batch remains. Validation happens before any
+// byte is written, so a rejected event never advances the sequence counter.
+func (l *Log) AppendBatch(events []Event) (BatchResult, error) {
+	if len(events) == 0 {
+		return BatchResult{}, errors.New("journal: empty batch")
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file == nil {
-		return errors.New("journal: log is closed")
+		return BatchResult{}, errors.New("journal: log is closed")
 	}
-	e.Sequence = l.next
-	if e.At.IsZero() {
-		e.At = time.Now().UTC()
+	now := time.Now().UTC()
+	encoded := make([][]byte, 0, len(events))
+	sequences := make([]uint64, 0, len(events))
+	seq := l.next
+	for i := range events {
+		e := events[i]
+		e.Sequence = seq
+		if e.At.IsZero() {
+			e.At = now
+		}
+		if err := e.Validate(); err != nil {
+			return BatchResult{}, fmt.Errorf("journal: event %d: %w", seq, err)
+		}
+		frame, err := encodeFrame(e)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		encoded = append(encoded, frame)
+		sequences = append(sequences, seq)
+		seq++
 	}
-	if err := e.Validate(); err != nil {
-		return err
+	var combined bytes.Buffer
+	for _, frame := range encoded {
+		combined.Write(frame)
 	}
-	frame, err := encodeFrame(e)
-	if err != nil {
-		return err
-	}
+	payload := combined.Bytes()
 	start, err := l.file.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return err
+		return BatchResult{}, err
 	}
-	write := func(part []byte) error { _, err := l.file.Write(part); return err }
-	if l.fault == FaultAfterHeader {
-		if err := write(frame[:12]); err != nil {
-			return err
-		}
-		l.fault = FaultNone
-		return errors.New("journal: injected failure after header")
-	}
-	if l.fault == FaultMidPayload {
-		cut := 12 + (len(frame)-12)/2
-		if err := write(frame[:cut]); err != nil {
-			return err
-		}
-		l.fault = FaultNone
-		return errors.New("journal: injected failure mid-payload")
-	}
-	if err := write(frame); err != nil {
+	rollback := func(cause error) (BatchResult, error) {
 		_ = l.file.Truncate(start)
-		return err
+		_, _ = l.file.Seek(0, io.SeekEnd)
+		return BatchResult{}, cause
+	}
+	// Fault injection mirrors the single-event Append semantics: a torn
+	// partial write stays on disk so the next Open truncates the tail, while
+	// a genuine write or Sync error rolls the batch back immediately.
+	switch l.fault {
+	case FaultAfterHeader:
+		if _, err := l.file.Write(payload[:min(12, len(payload))]); err != nil {
+			return rollback(err)
+		}
+		l.fault = FaultNone
+		return BatchResult{}, errors.New("journal: injected failure after header")
+	case FaultMidPayload:
+		// Keep the cut inside the first frame so the whole batch remains a
+		// single torn tail rather than leaving complete frames behind.
+		cut := 12 + (len(encoded[0])-12)/2
+		if cut >= len(payload) {
+			cut = len(payload) / 2
+		}
+		if _, err := l.file.Write(payload[:cut]); err != nil {
+			return rollback(err)
+		}
+		l.fault = FaultNone
+		return BatchResult{}, errors.New("journal: injected failure mid-payload")
+	}
+	n, err := l.file.Write(payload)
+	if err != nil {
+		return rollback(err)
+	}
+	if n != len(payload) {
+		return rollback(io.ErrShortWrite)
 	}
 	if l.fault == FaultBeforeSync {
 		l.fault = FaultNone
-		return errors.New("journal: injected failure before sync")
+		return rollback(errors.New("journal: injected failure before sync"))
+	}
+	if l.syncHook != nil {
+		l.syncHook()
 	}
 	if err := l.file.Sync(); err != nil {
-		_ = l.file.Truncate(start)
-		_, _ = l.file.Seek(0, io.SeekEnd)
-		return err
+		return rollback(err)
 	}
-	l.next++
-	return nil
+	l.next = seq
+	return BatchResult{Sequences: sequences, Bytes: int64(len(payload)), Synced: true}, nil
 }
 
 func Scan(path string) (ScanResult, error) {

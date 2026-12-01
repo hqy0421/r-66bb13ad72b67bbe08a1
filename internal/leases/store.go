@@ -172,59 +172,131 @@ func (s *Store) NextGeneration(identity string) uint64 {
 	return max + 1
 }
 
-func (s *Store) Apply(next Lease) error {
+// indexSet mirrors the four indexes maintained by Store. Batch verification
+// copies the live indexes so a whole group can be simulated without touching
+// committed state.
+type indexSet struct {
+	byID       map[string]Lease
+	byIdentity map[string]string
+	byResource map[string]string
+	byToken    map[string]string
+}
+
+func cloneIndexes(s *Store) indexSet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx := indexSet{
+		byID:       make(map[string]Lease, len(s.byID)),
+		byIdentity: make(map[string]string, len(s.byIdentity)),
+		byResource: make(map[string]string, len(s.byResource)),
+		byToken:    make(map[string]string, len(s.byToken)),
+	}
+	for k, v := range s.byID {
+		idx.byID[k] = v.Clone()
+	}
+	for k, v := range s.byIdentity {
+		idx.byIdentity[k] = v
+	}
+	for k, v := range s.byResource {
+		idx.byResource[k] = v
+	}
+	for k, v := range s.byToken {
+		idx.byToken[k] = v
+	}
+	return idx
+}
+
+// applyTo contains the exact index transition of Apply, directed at an
+// explicit index set so verification and commit cannot drift apart.
+func applyTo(idx indexSet, next Lease) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if next.PreviousID != "" && next.PreviousID != next.ID {
-		if prior, ok := s.byID[next.PreviousID]; ok {
-			delete(s.byIdentity, strings.ToLower(prior.Identity))
-			delete(s.byResource, resourceKey(prior.PoolID, prior.Resource))
+		if prior, ok := idx.byID[next.PreviousID]; ok {
+			delete(idx.byIdentity, strings.ToLower(prior.Identity))
+			delete(idx.byResource, resourceKey(prior.PoolID, prior.Resource))
 			if prior.OfferToken != "" {
-				delete(s.byToken, prior.OfferToken)
+				delete(idx.byToken, prior.OfferToken)
 			}
-			delete(s.byID, next.PreviousID)
+			delete(idx.byID, next.PreviousID)
 		}
 	}
 	identity := strings.ToLower(next.Identity)
 	resKey := resourceKey(next.PoolID, next.Resource)
-	if old, ok := s.byID[next.ID]; ok && next.Generation < old.Generation {
+	if old, ok := idx.byID[next.ID]; ok && next.Generation < old.Generation {
 		return fmt.Errorf("leases: stale generation %d for %s, current %d", next.Generation, next.ID, old.Generation)
 	}
 	if next.Occupies(next.UpdatedAt) {
-		if otherID, ok := s.byIdentity[identity]; ok && otherID != next.ID {
-			if other := s.byID[otherID]; other.Occupies(next.UpdatedAt) {
+		if otherID, ok := idx.byIdentity[identity]; ok && otherID != next.ID {
+			if other := idx.byID[otherID]; other.Occupies(next.UpdatedAt) {
 				return fmt.Errorf("leases: identity %s already owns %s", identity, other.ID)
 			}
 		}
-		if otherID, ok := s.byResource[resKey]; ok && otherID != next.ID {
-			if other := s.byID[otherID]; other.Occupies(next.UpdatedAt) {
+		if otherID, ok := idx.byResource[resKey]; ok && otherID != next.ID {
+			if other := idx.byID[otherID]; other.Occupies(next.UpdatedAt) {
 				return fmt.Errorf("leases: resource %s already owned by %s", resKey, other.ID)
 			}
 		}
 	}
-	if old, ok := s.byID[next.ID]; ok {
+	if old, ok := idx.byID[next.ID]; ok {
 		if old.OfferToken != "" && old.OfferToken != next.OfferToken {
-			delete(s.byToken, old.OfferToken)
+			delete(idx.byToken, old.OfferToken)
 		}
 		if !next.Occupies(next.UpdatedAt) {
-			delete(s.byIdentity, strings.ToLower(old.Identity))
-			delete(s.byResource, resourceKey(old.PoolID, old.Resource))
+			delete(idx.byIdentity, strings.ToLower(old.Identity))
+			delete(idx.byResource, resourceKey(old.PoolID, old.Resource))
 		}
 	}
-	s.byID[next.ID] = next.Clone()
+	idx.byID[next.ID] = next.Clone()
 	if next.Occupies(next.UpdatedAt) {
-		s.byIdentity[identity] = next.ID
-		s.byResource[resKey] = next.ID
+		idx.byIdentity[identity] = next.ID
+		idx.byResource[resKey] = next.ID
 	}
 	if next.State == Offered && next.OfferToken != "" {
-		s.byToken[next.OfferToken] = next.ID
+		idx.byToken[next.OfferToken] = next.ID
 	} else if next.OfferToken != "" {
-		delete(s.byToken, next.OfferToken)
+		delete(idx.byToken, next.OfferToken)
 	}
 	return nil
+}
+
+// VerifyBatch simulates every lease transition in order on a copy of the live
+// indexes and returns the first conflict without mutating the store.
+func (s *Store) VerifyBatch(pending []Lease) error {
+	for _, l := range pending {
+		if err := l.Validate(); err != nil {
+			return err
+		}
+	}
+	idx := cloneIndexes(s)
+	for _, l := range pending {
+		if err := applyTo(idx, l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CommitBatch installs previously verified transitions into the live store.
+// The caller must hold the group commit barrier so nothing can mutate the
+// store between verification and commit.
+func (s *Store) CommitBatch(pending []Lease) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := indexSet{byID: s.byID, byIdentity: s.byIdentity, byResource: s.byResource, byToken: s.byToken}
+	for _, l := range pending {
+		if err := applyTo(idx, l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) Apply(next Lease) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return applyTo(indexSet{byID: s.byID, byIdentity: s.byIdentity, byResource: s.byResource, byToken: s.byToken}, next)
 }
 
 func (s *Store) BuildOffer(identity, clientID, bindingID, family, poolID, resource string, poolGeneration uint64, transaction uint32, relay RelayBinding, now time.Time, ttl time.Duration) (Lease, error) {

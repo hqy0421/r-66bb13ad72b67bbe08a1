@@ -313,14 +313,22 @@ func (m *Manager) isReservedForOther(p *Pool, identity, resource string) bool {
 func (m *Manager) Candidate(poolID, identity, requested string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	resource, _, err := m.candidateLocked(poolID, identity, requested, m.used, m.cursors)
+	return resource, err
+}
+
+// candidateLocked runs selection against an explicit used/cursors state. It
+// mutates only the supplied maps, so batch verification can run it on a copy
+// without touching the live manager.
+func (m *Manager) candidateLocked(poolID, identity, requested string, used, cursors map[string]string) (string, bool, error) {
 	p, ok := m.pools[poolID]
 	if !ok {
-		return "", fmt.Errorf("pools: unknown pool %s", poolID)
+		return "", false, fmt.Errorf("pools: unknown pool %s", poolID)
 	}
 	identity = strings.ToLower(strings.TrimSpace(identity))
 	if reserved, ok := p.Reservations[identity]; ok {
-		if _, occupied := m.used[p.ID+"|"+reserved]; !occupied {
-			return reserved, nil
+		if _, occupied := used[p.ID+"|"+reserved]; !occupied {
+			return reserved, false, nil
 		}
 	}
 	if requested != "" {
@@ -328,21 +336,21 @@ func (m *Manager) Candidate(poolID, identity, requested string) (string, error) 
 		if err == nil {
 			key := p.ID + "|" + resource
 			_, excluded := p.Excluded[resource]
-			_, used := m.used[key]
-			if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
-				return resource, nil
+			_, taken := used[key]
+			if !excluded && !taken && !m.isReservedForOther(p, identity, resource) {
+				return resource, false, nil
 			}
 		}
 	}
 	if p.Family == IPv4 {
-		return m.nextAddressLocked(p, identity)
+		return m.nextAddressLocked(p, identity, used, cursors)
 	}
-	return m.nextPrefixLocked(p, identity)
+	return m.nextPrefixLocked(p, identity, used, cursors)
 }
 
-func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
+func (m *Manager) nextAddressLocked(p *Pool, identity string, used, cursors map[string]string) (string, bool, error) {
 	start := p.Start
-	if cursor := m.cursors[p.ID]; cursor != "" {
+	if cursor := cursors[p.ID]; cursor != "" {
 		if a, err := netip.ParseAddr(cursor); err == nil && a.Compare(p.Start) >= 0 && a.Compare(p.End) <= 0 {
 			start = a.Next()
 		}
@@ -354,10 +362,10 @@ func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
 	for {
 		resource := current.String()
 		_, excluded := p.Excluded[resource]
-		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
-			m.cursors[p.ID] = resource
-			return resource, nil
+		_, taken := used[p.ID+"|"+resource]
+		if !excluded && !taken && !m.isReservedForOther(p, identity, resource) {
+			cursors[p.ID] = resource
+			return resource, true, nil
 		}
 		current = current.Next()
 		if !current.IsValid() || current.Compare(p.End) > 0 {
@@ -367,7 +375,7 @@ func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
 			break
 		}
 	}
-	return "", fmt.Errorf("pools: pool %s is exhausted", p.ID)
+	return "", false, fmt.Errorf("pools: pool %s is exhausted", p.ID)
 }
 
 func prefixStep(bits int) uint8 { return uint8(128 - bits) }
@@ -386,10 +394,10 @@ func addPrefix(addr netip.Addr, bits int) netip.Addr {
 	return netip.AddrFrom16(b)
 }
 
-func (m *Manager) nextPrefixLocked(p *Pool, identity string) (string, error) {
+func (m *Manager) nextPrefixLocked(p *Pool, identity string, used, cursors map[string]string) (string, bool, error) {
 	start := netip.PrefixFrom(p.Subnet.Addr(), p.DelegatedBits).Masked().Addr()
 	current := start
-	if cursor := m.cursors[p.ID]; cursor != "" {
+	if cursor := cursors[p.ID]; cursor != "" {
 		if prefix, err := netip.ParsePrefix(cursor); err == nil {
 			current = addPrefix(prefix.Addr(), p.DelegatedBits)
 		}
@@ -398,17 +406,172 @@ func (m *Manager) nextPrefixLocked(p *Pool, identity string) (string, error) {
 	for i := uint64(0); i < limit && p.Subnet.Contains(current); i++ {
 		resource := netip.PrefixFrom(current, p.DelegatedBits).String()
 		_, excluded := p.Excluded[resource]
-		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
-			m.cursors[p.ID] = resource
-			return resource, nil
+		_, taken := used[p.ID+"|"+resource]
+		if !excluded && !taken && !m.isReservedForOther(p, identity, resource) {
+			cursors[p.ID] = resource
+			return resource, true, nil
 		}
 		current = addPrefix(current, p.DelegatedBits)
 		if !p.Subnet.Contains(current) {
 			current = start
 		}
 	}
-	return "", fmt.Errorf("pools: pool %s is exhausted or exceeds bounded scan", p.ID)
+	return "", false, fmt.Errorf("pools: pool %s is exhausted or exceeds bounded scan", p.ID)
+}
+
+// OpKind selects which pool claim mutation a batch Op performs.
+type OpKind string
+
+const (
+	OpClaim    OpKind = "claim"
+	OpTransfer OpKind = "transfer"
+	OpRelease  OpKind = "release"
+)
+
+// Op is one deferred pool mutation belonging to a group commit. For OpClaim,
+// an empty Resource means the manager must select one from the pool using
+// Identity and Requested; selection is performed inside VerifyBatch on a
+// simulated copy, so preparation never mutates live cursors or claims.
+type Op struct {
+	Kind      OpKind
+	PoolID    string
+	Resource  string
+	LeaseID   string
+	FromID    string // used only by OpTransfer
+	Identity  string // used only by OpClaim with empty Resource
+	Requested string // client-preferred resource, used only by OpClaim
+}
+
+func (m *Manager) validateOp(op Op) (*Pool, string, error) {
+	p, ok := m.pools[op.PoolID]
+	if !ok {
+		return nil, "", fmt.Errorf("pools: unknown pool %s", op.PoolID)
+	}
+	resource, err := p.canonicalResource(op.Resource)
+	if err != nil {
+		return nil, "", err
+	}
+	return p, resource, nil
+}
+
+// applyOpTo runs one op against an explicit used-map, so VerifyBatch can
+// simulate the whole group on a copy without touching live state.
+func applyOpTo(used map[string]string, op Op) error {
+	key := op.PoolID + "|" + op.Resource
+	switch op.Kind {
+	case OpClaim:
+		if owner, taken := used[key]; taken && owner != op.LeaseID {
+			return fmt.Errorf("pools: resource %s already belongs to %s", op.Resource, owner)
+		}
+		used[key] = op.LeaseID
+	case OpTransfer:
+		owner, ok := used[key]
+		if !ok {
+			return fmt.Errorf("pools: resource %s is not claimed", op.Resource)
+		}
+		if owner != op.FromID {
+			return fmt.Errorf("pools: resource %s belongs to %s, not %s", op.Resource, owner, op.FromID)
+		}
+		used[key] = op.LeaseID
+	case OpRelease:
+		if owner, taken := used[key]; taken && owner != op.LeaseID {
+			return fmt.Errorf("pools: resource %s belongs to %s, not %s", op.Resource, owner, op.LeaseID)
+		}
+		delete(used, key)
+	default:
+		return fmt.Errorf("pools: unknown batch op %q", op.Kind)
+	}
+	return nil
+}
+
+// SnapshotMaps returns fresh copies of the live claims and cursors for
+// callers that run selection inside the group commit barrier.
+func (m *Manager) SnapshotMaps() (map[string]string, map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	used := make(map[string]string, len(m.used))
+	for k, v := range m.used {
+		used[k] = v
+	}
+	cursors := make(map[string]string, len(m.cursors))
+	for k, v := range m.cursors {
+		cursors[k] = v
+	}
+	return used, cursors
+}
+
+// SelectFor resolves one claim op's resource against the supplied simulated
+// state, advancing only the supplied cursor map. It records no claim; the
+// caller applies the resulting op through VerifyBatch/CommitBatch.
+func (m *Manager) SelectFor(op Op, used, cursors map[string]string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if op.Resource != "" {
+		if _, _, err := m.validateOp(op); err != nil {
+			return "", false, err
+		}
+		return op.Resource, false, nil
+	}
+	return m.candidateLocked(op.PoolID, op.Identity, op.Requested, used, cursors)
+}
+
+// ApplySimulated applies one already-resolved op to a caller-owned used map
+// (for example the simulated copy maintained during group commit). It takes
+// the manager lock only to validate the op against pool configuration.
+func (m *Manager) ApplySimulated(op Op, used map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, _, err := m.validateOp(op); err != nil {
+		return err
+	}
+	return applyOpTo(used, op)
+}
+
+// VerifyBatch simulates every op in order on a full copy of the live claims
+// and cursors and returns the resolved ops plus the simulated next state.
+// Claim selection happens here on the copy, so a rejected batch leaves no
+// cursor or claim side effects behind. Multiple claims in one batch see each
+// other's simulated allocation because they share the same maps.
+func (m *Manager) VerifyBatch(ops []Op) ([]Op, map[string]string, map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	used := make(map[string]string, len(m.used)+len(ops))
+	for k, v := range m.used {
+		used[k] = v
+	}
+	cursors := make(map[string]string, len(m.cursors)+len(ops))
+	for k, v := range m.cursors {
+		cursors[k] = v
+	}
+	resolved := make([]Op, len(ops))
+	for i, op := range ops {
+		if op.Kind == OpClaim && op.Resource == "" {
+			resource, _, err := m.candidateLocked(op.PoolID, op.Identity, op.Requested, used, cursors)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			op.Resource = resource
+		}
+		if _, _, err := m.validateOp(op); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := applyOpTo(used, op); err != nil {
+			return nil, nil, nil, err
+		}
+		resolved[i] = op
+	}
+	return resolved, used, cursors, nil
+}
+
+// CommitBatch installs the state simulated by VerifyBatch. The caller must
+// hold the group commit barrier so no mutation can land between verification
+// and commit.
+func (m *Manager) CommitBatch(used, cursors map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.used = used
+	m.cursors = cursors
+	return nil
 }
 
 func (m *Manager) Claim(poolID, resource, leaseID string) error {
